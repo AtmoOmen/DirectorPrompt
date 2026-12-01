@@ -47,12 +47,14 @@ public class App : Application
             return;
         }
 
-        Log.Logger                             =  LoggingConfiguration.CreateLogger();
-        desktop.ShutdownMode                   =  ShutdownMode.OnExplicitShutdown;
-        desktop.Exit                           += OnExit;
-        Dispatcher.UIThread.UnhandledException += OnDispatcherUnhandledException;
+        Win32IMEHelper.Initialize();
+
+        Log.Logger                                 =  LoggingConfiguration.CreateLogger();
+        desktop.ShutdownMode                       =  ShutdownMode.OnExplicitShutdown;
+        desktop.Exit                               += OnExit;
+        Dispatcher.UIThread.UnhandledException     += OnDispatcherUnhandledException;
         AppDomain.CurrentDomain.UnhandledException += OnUnhandledException;
-        TaskScheduler.UnobservedTaskException     += OnUnobservedTaskException;
+        TaskScheduler.UnobservedTaskException      += OnUnobservedTaskException;
 
         Log.Information
         (
@@ -64,7 +66,7 @@ public class App : Application
 
         try
         {
-            var settingsStore = new UserSettingsStore();
+            var settingsStore    = new UserSettingsStore();
             var settingsMigrated = settingsStore.MigrateIfNeeded();
 
             Log.Information("用户设置已准备: 已迁移={SettingsMigrated}", settingsMigrated);
@@ -385,9 +387,9 @@ public class App : Application
         {
             services.AddSingleton<LinuxNotificationService>();
             services.AddSingleton<INotificationService>
-            (serviceProvider => serviceProvider.GetRequiredService<LinuxNotificationService>());
+                (serviceProvider => serviceProvider.GetRequiredService<LinuxNotificationService>());
             services.AddHostedService
-            (serviceProvider => serviceProvider.GetRequiredService<LinuxNotificationService>());
+                (serviceProvider => serviceProvider.GetRequiredService<LinuxNotificationService>());
             return;
         }
 #endif
