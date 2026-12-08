@@ -39,6 +39,47 @@ function Write-Step([string]$Msg) {
     Write-Host ">>> $Msg"
 }
 
+function Test-ChannelPackageFileName([string]$FileName) {
+    if ($FileName -notmatch '-(full|delta)\.nupkg$') {
+        return $false
+    }
+
+    $isLinuxPackage = $FileName -match '-linux-(full|delta)\.nupkg$'
+    return $Channel -eq 'linux' ? $isLinuxPackage : -not $isLinuxPackage
+}
+
+function Get-R2BucketObjectKeys([string]$AccountId, [string]$ApiToken, [string]$Bucket) {
+    $keys = [System.Collections.Generic.List[string]]::new()
+    $cursor = ''
+
+    while ($true) {
+        $apiUrl = "https://api.cloudflare.com/client/v4/accounts/$AccountId/r2/buckets/$Bucket/objects?per_page=1000"
+        if ($cursor) {
+            $apiUrl += "&cursor=$([uri]::EscapeDataString($cursor))"
+        }
+
+        $response = Invoke-RestMethod -Uri $apiUrl -Headers @{ Authorization = "Bearer $ApiToken" } -ErrorAction Stop
+        if (-not $response.success) {
+            throw "Cloudflare R2 list objects API returned failure for bucket '$Bucket'."
+        }
+
+        foreach ($item in @($response.result)) {
+            if ($item.key) {
+                $keys.Add($item.key)
+            }
+        }
+
+        if ($response.result_info -and $response.result_info.is_truncated -and $response.result_info.cursor) {
+            $cursor = $response.result_info.cursor
+        }
+        else {
+            break
+        }
+    }
+
+    return @($keys)
+}
+
 # ---- Extract version ----
 $version = $env:GITHUB_REF -replace '.*/'
 Write-Step "Release version: $version"
@@ -71,12 +112,17 @@ catch {
     Write-Step "No remote $releaseFileName found, skipping delta generation"
 }
 
+$preExistingNupkgs = @{}
 if ($remoteAssets.Count -gt 0) {
     Write-Step 'Downloading previous release for delta generation...'
-    vpk download http --url $WorkerUrl --channel $Channel --timeout 30
+    vpk download http --url $WorkerUrl --channel $Channel -o $OutputDir --timeout 30
 
     if ($LASTEXITCODE -ne 0) {
         throw "Download of previous release failed (exit=$LASTEXITCODE)"
+    }
+
+    Get-ChildItem -Path $OutputDir -Filter '*.nupkg' -File | ForEach-Object {
+        $preExistingNupkgs[$_.Name] = $true
     }
 }
 
@@ -104,6 +150,13 @@ if ($LASTEXITCODE -ne 0) {
     throw "Velopack packaging failed (exit=$LASTEXITCODE)"
 }
 
+if ($preExistingNupkgs.Count -gt 0) {
+    $normalizedVersion = $version -replace '^v', ''
+    Get-ChildItem -Path $OutputDir -Filter '*.nupkg' -File | Where-Object {
+        $preExistingNupkgs.ContainsKey($_.Name) -and $_.Name -notmatch ([regex]::Escape("-$normalizedVersion-"))
+    } | Remove-Item -Force
+}
+
 # ---- 3. Read local generated entries ----
 $localReleasePath = Join-Path $OutputDir $releaseFileName
 $localJson   = Get-Content -LiteralPath $localReleasePath -Encoding utf8 | ConvertFrom-Json
@@ -120,8 +173,9 @@ $mergedList = @($merged.Values)
 # ---- 5. Keep latest N versions ----
 $versionMap = @{}
 foreach ($a in $mergedList) {
-    if (-not $versionMap.ContainsKey($a.Version)) { $versionMap[$a.Version] = @() }
-    $versionMap[$a.Version] += $a
+    $v = $a.Version -replace '^v', ''
+    if (-not $versionMap.ContainsKey($v)) { $versionMap[$v] = @() }
+    $versionMap[$v] += $a
 }
 $sortedVersions = $versionMap.Keys | Sort-Object { [Version]$_ } -Descending
 $keepVersions   = $sortedVersions | Select-Object -First $MaxVersions
@@ -130,20 +184,12 @@ foreach ($v in $keepVersions) { $keepSet[$v] = $true }
 
 Write-Step "Keeping versions ($($keepVersions.Count)): $($keepVersions -join ', ')"
 
-$keepAssets       = @($mergedList | Where-Object { $keepSet.ContainsKey($_.Version) })
+$keepAssets       = @($mergedList | Where-Object { $keepSet.ContainsKey(($_.Version -replace '^v', '')) })
 $keepSetFileNames = @{}
 foreach ($a in $keepAssets) { $keepSetFileNames[$a.FileName] = $true }
 
-# ---- 6. Delete stale nupkgs ----
-$deleteAssets = @($mergedList | Where-Object { -not $keepSetFileNames.ContainsKey($_.FileName) })
-foreach ($a in $deleteAssets) {
-    Write-Host "  Deleting stale nupkg: $($a.FileName)"
-    npx wrangler r2 object delete "$BucketName/$($a.FileName)" --remote
-    if ($LASTEXITCODE -ne 0) { throw "Delete failed: $($a.FileName)" }
-}
-
-# ---- 7. Upload new nupkgs (1yr immutable) ----
-Get-ChildItem -Path (Join-Path $OutputDir '*.nupkg') -File | ForEach-Object {
+# ---- 6. Upload new nupkgs (1yr immutable) ----
+Get-ChildItem -Path $OutputDir -Filter '*.nupkg' -File | ForEach-Object {
     Write-Host "  Uploading nupkg: $($_.Name)"
     npx wrangler r2 object put "$BucketName/$($_.Name)" `
         --remote --file $_.FullName `
@@ -151,9 +197,9 @@ Get-ChildItem -Path (Join-Path $OutputDir '*.nupkg') -File | ForEach-Object {
     if ($LASTEXITCODE -ne 0) { throw "Upload failed: $($_.Name)" }
 }
 
-# ---- 8. Build and upload the channel feed ----
+# ---- 7. Build and upload the channel feed ----
 Write-Step "Uploading $releaseFileName..."
-$sortedKeep = $keepAssets | Sort-Object { [Version]$_.Version } -Descending
+$sortedKeep = $keepAssets | Sort-Object { [Version]($_.Version -replace '^v', '') } -Descending
 $releaseJson = @{ Assets = @($sortedKeep) } | ConvertTo-Json -Depth 3
 $releaseJsonPath = $localReleasePath
 $releaseJson | Set-Content -LiteralPath $releaseJsonPath -Encoding utf8NoBOM
@@ -161,5 +207,16 @@ npx wrangler r2 object put "$BucketName/$releaseFileName" `
     --remote --file $releaseJsonPath `
     --content-type 'application/json; charset=utf-8'
 if ($LASTEXITCODE -ne 0) { throw "Upload of $releaseFileName failed" }
+
+# ---- 8. Reconcile and delete stale nupkgs in R2 ----
+Write-Step "Reconciling stale $Channel nupkgs in R2..."
+$bucketKeys = Get-R2BucketObjectKeys -AccountId $env:CLOUDFLARE_ACCOUNT_ID -ApiToken $env:CLOUDFLARE_API_TOKEN -Bucket $BucketName
+$channelKeys = @($bucketKeys | Where-Object { Test-ChannelPackageFileName $_ })
+$deleteKeys = @($channelKeys | Where-Object { -not $keepSetFileNames.ContainsKey($_) })
+foreach ($key in $deleteKeys) {
+    Write-Host "  Deleting stale nupkg: $key"
+    npx wrangler r2 object delete "$BucketName/$key" --remote
+    if ($LASTEXITCODE -ne 0) { throw "Delete failed: $key" }
+}
 
 Write-Host "Done: $($keepAssets.Count) nupkgs, $($keepVersions.Count) versions."

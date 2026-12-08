@@ -33,8 +33,44 @@ function Write-Step([string]$Msg) {
 }
 
 function Test-ChannelPackageFileName([string]$FileName) {
+    if ($FileName -notmatch '-(full|delta)\.nupkg$') {
+        return $false
+    }
+
     $isLinuxPackage = $FileName -match '-linux-(full|delta)\.nupkg$'
     return $Channel -eq 'linux' ? $isLinuxPackage : -not $isLinuxPackage
+}
+
+function Get-R2BucketObjectKeys([string]$AccountId, [string]$ApiToken, [string]$Bucket) {
+    $keys = [System.Collections.Generic.List[string]]::new()
+    $cursor = ''
+
+    while ($true) {
+        $apiUrl = "https://api.cloudflare.com/client/v4/accounts/$AccountId/r2/buckets/$Bucket/objects?per_page=1000"
+        if ($cursor) {
+            $apiUrl += "&cursor=$([uri]::EscapeDataString($cursor))"
+        }
+
+        $response = Invoke-RestMethod -Uri $apiUrl -Headers @{ Authorization = "Bearer $ApiToken" } -ErrorAction Stop
+        if (-not $response.success) {
+            throw "Cloudflare R2 list objects API returned failure for bucket '$Bucket'."
+        }
+
+        foreach ($item in @($response.result)) {
+            if ($item.key) {
+                $keys.Add($item.key)
+            }
+        }
+
+        if ($response.result_info -and $response.result_info.is_truncated -and $response.result_info.cursor) {
+            $cursor = $response.result_info.cursor
+        }
+        else {
+            break
+        }
+    }
+
+    return @($keys)
 }
 
 if (-not (Get-Command wrangler -ErrorAction SilentlyContinue)) {
@@ -121,8 +157,12 @@ foreach ($tag in $releaseArray) {
     Get-ChildItem -LiteralPath $workDir -Filter '*.nupkg' -File | Remove-Item -Force
 }
 
+if ($allAssets.Count -eq 0) {
+    throw "No $Channel nupkg assets found in latest $Limit releases."
+}
+
 # ---- 3. Sort, build and upload release feeds ----
-$sortedAssets = $allAssets | Sort-Object { [Version]$_.Version } -Descending
+$sortedAssets = $allAssets | Sort-Object { [Version]($_.Version -replace '^v', '') } -Descending
 
 $releaseJson = @{ Assets = @($sortedAssets) } | ConvertTo-Json -Depth 3
 $releaseJsonPath = Join-Path $workDir $releaseFileName
@@ -145,25 +185,22 @@ Write-Step 'Cleaning up stale nupkgs in R2...'
 $keepFileNames = @{}
 foreach ($a in $sortedAssets) { $keepFileNames[$a.FileName] = $true }
 
-$apiUrl = "https://api.cloudflare.com/client/v4/accounts/$env:CLOUDFLARE_ACCOUNT_ID/r2/buckets/$BucketName/objects?limit=1000"
-try {
-    $response = Invoke-RestMethod -Uri $apiUrl -Headers @{ Authorization = "Bearer $env:CLOUDFLARE_API_TOKEN" } -ErrorAction Stop
-    $allKeys = @($response.result | Where-Object { Test-ChannelPackageFileName $_.key } | ForEach-Object { $_.key })
-    Write-Host "  $($allKeys.Count) nupkgs in R2"
+$bucketKeys = Get-R2BucketObjectKeys -AccountId $env:CLOUDFLARE_ACCOUNT_ID -ApiToken $env:CLOUDFLARE_API_TOKEN -Bucket $BucketName
+$allKeys = @($bucketKeys | Where-Object { Test-ChannelPackageFileName $_ })
+Write-Host "  $($allKeys.Count) nupkgs in R2"
 
-    $deleted = 0
-    foreach ($key in $allKeys) {
-        if (-not $keepFileNames.ContainsKey($key)) {
-            Write-Host "  Deleting stale nupkg: $key"
-            npx wrangler r2 object delete "$BucketName/$key" --remote
-            if ($LASTEXITCODE -eq 0) { $deleted++ }
+$deleted = 0
+foreach ($key in $allKeys) {
+    if (-not $keepFileNames.ContainsKey($key)) {
+        Write-Host "  Deleting stale nupkg: $key"
+        npx wrangler r2 object delete "$BucketName/$key" --remote
+        if ($LASTEXITCODE -ne 0) {
+            throw "Delete of $key failed (exit=$LASTEXITCODE)"
         }
+        $deleted++
     }
-    Write-Host "  Deleted $deleted stale nupkgs"
 }
-catch {
-    Write-Warning "  Failed to list R2 objects: $_ , skipping cleanup."
-}
+Write-Host "  Deleted $deleted stale nupkgs"
 
 Write-Host "`nBackfill and cleanup complete."
 
