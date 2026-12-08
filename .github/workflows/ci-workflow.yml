@@ -42,10 +42,13 @@ jobs:
               with:
                   dotnet-version: 10.0.x
 
-            - name: Setup Node.js
-              uses: actions/setup-node@v5
+            - name: Setup Python
+              uses: actions/setup-python@v5
               with:
-                  node-version: "22"
+                  python-version: "3.12"
+
+            - name: Install Python dependencies
+              run: python -m pip install --quiet boto3
 
             - name: Restore NuGet Packages
               run: dotnet restore DirectorPrompt.slnx
@@ -70,8 +73,11 @@ jobs:
 
             - name: Velopack Build and Upload
               env:
-                  CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
-                  CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
+                  R2_ACCOUNT_ID: ${{ secrets.R2_ACCOUNT_ID }}
+                  R2_ACCESS_KEY_ID: ${{ secrets.R2_ACCESS_KEY_ID }}
+                  R2_SECRET_ACCESS_KEY: ${{ secrets.R2_SECRET_ACCESS_KEY }}
+                  CF_ZONE_ID: ${{ secrets.CF_ZONE_ID }}
+                  CF_PURGE_API_TOKEN: ${{ secrets.CF_PURGE_API_TOKEN }}
               shell: pwsh
               run: |
                   ./scripts/ci-velopack-upload.ps1 `
@@ -86,28 +92,6 @@ jobs:
               with:
                   name: directorprompt-release-${{ matrix.channel }}
                   path: Releases/${{ matrix.channel }}/
-
-            - name: Purge CF cache after R2 upload
-              if: success()
-              continue-on-error: true
-              env:
-                  CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
-                  CLOUDFLARE_ZONE_ID: ${{ secrets.CLOUDFLARE_ZONE_ID }}
-              shell: pwsh
-              run: |
-                  $releaseFile = 'releases.${{ matrix.channel }}.json'
-                  $body = @{ files = @("https://dp-distribute.atmoomen.top/$releaseFile") } | ConvertTo-Json -Compress
-                  try {
-                    Invoke-RestMethod -Uri "https://api.cloudflare.com/client/v4/zones/$env:CLOUDFLARE_ZONE_ID/purge_cache" `
-                      -Method Post `
-                      -Headers @{ Authorization = "Bearer $env:CLOUDFLARE_API_TOKEN" } `
-                      -ContentType 'application/json' `
-                      -Body $body
-                    Write-Host "Purged: /$releaseFile"
-                  }
-                  catch {
-                    Write-Warning "Purge failed: $_"
-                  }
 
     create-release:
         name: Create GitHub Release

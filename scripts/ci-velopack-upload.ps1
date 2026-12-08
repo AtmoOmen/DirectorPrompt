@@ -88,9 +88,6 @@ Write-Step "Release version: $version"
 if (-not (Get-Command vpk -ErrorAction SilentlyContinue)) {
     dotnet tool install -g vpk
 }
-if (-not (Get-Command wrangler -ErrorAction SilentlyContinue)) {
-    npm install -g wrangler
-}
 
 New-Item -ItemType Directory -Path $OutputDir -Force | Out-Null
 
@@ -188,35 +185,18 @@ $keepAssets       = @($mergedList | Where-Object { $keepSet.ContainsKey(($_.Vers
 $keepSetFileNames = @{}
 foreach ($a in $keepAssets) { $keepSetFileNames[$a.FileName] = $true }
 
-# ---- 6. Upload new nupkgs (1yr immutable) ----
-Get-ChildItem -Path $OutputDir -Filter '*.nupkg' -File | ForEach-Object {
-    Write-Host "  Uploading nupkg: $($_.Name)"
-    npx wrangler r2 object put "$BucketName/$($_.Name)" `
-        --remote --file $_.FullName `
-        --content-type 'application/octet-stream'
-    if ($LASTEXITCODE -ne 0) { throw "Upload failed: $($_.Name)" }
-}
-
-# ---- 7. Build and upload the channel feed ----
-Write-Step "Uploading $releaseFileName..."
+# ---- 6. Build channel feed and sync to R2 via Python boto3 ----
+Write-Step "Preparing $releaseFileName and syncing to R2..."
 $sortedKeep = $keepAssets | Sort-Object { [Version]($_.Version -replace '^v', '') } -Descending
 $releaseJson = @{ Assets = @($sortedKeep) } | ConvertTo-Json -Depth 3
 $releaseJsonPath = $localReleasePath
 $releaseJson | Set-Content -LiteralPath $releaseJsonPath -Encoding utf8NoBOM
-npx wrangler r2 object put "$BucketName/$releaseFileName" `
-    --remote --file $releaseJsonPath `
-    --content-type 'application/json; charset=utf-8'
-if ($LASTEXITCODE -ne 0) { throw "Upload of $releaseFileName failed" }
 
-# ---- 8. Reconcile and delete stale nupkgs in R2 ----
-Write-Step "Reconciling stale $Channel nupkgs in R2..."
-$bucketKeys = Get-R2BucketObjectKeys -AccountId $env:CLOUDFLARE_ACCOUNT_ID -ApiToken $env:CLOUDFLARE_API_TOKEN -Bucket $BucketName
-$channelKeys = @($bucketKeys | Where-Object { Test-ChannelPackageFileName $_ })
-$deleteKeys = @($channelKeys | Where-Object { -not $keepSetFileNames.ContainsKey($_) })
-foreach ($key in $deleteKeys) {
-    Write-Host "  Deleting stale nupkg: $key"
-    npx wrangler r2 object delete "$BucketName/$key" --remote
-    if ($LASTEXITCODE -ne 0) { throw "Delete failed: $key" }
-}
+$syncScript = Join-Path $PSScriptRoot 'r2_sync.py'
+python $syncScript upload `
+    --channel $Channel `
+    --output-dir $OutputDir `
+    --releases-json $releaseJsonPath
+if ($LASTEXITCODE -ne 0) { throw "R2 sync failed (exit=$LASTEXITCODE)" }
 
 Write-Host "Done: $($keepAssets.Count) nupkgs, $($keepVersions.Count) versions."
