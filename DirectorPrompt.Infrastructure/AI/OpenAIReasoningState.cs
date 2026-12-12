@@ -8,9 +8,20 @@ namespace DirectorPrompt.Infrastructure.AI;
 
 internal sealed class OpenAIReasoningState
 {
+    private const string DUMMY_THOUGHT_SIGNATURE = "skip_thought_signature_validator";
+
+    private readonly Dictionary<int, string> toolCallIDs = [];
+
     public JsonObject Reasoning { get; init; } = [];
 
     public Dictionary<int, JsonObject> ToolExtras { get; init; } = [];
+
+    public Dictionary<string, JsonObject> ToolExtrasByID { get; init; } = [];
+
+    public bool HasData =>
+        Reasoning.Count      > 0 ||
+        ToolExtras.Count     > 0 ||
+        ToolExtrasByID.Count > 0;
 
     public string Append(JsonElement response, bool streaming)
     {
@@ -44,21 +55,50 @@ internal sealed class OpenAIReasoningState
 
             foreach (var call in calls.EnumerateArray())
             {
-                var index = call.TryGetProperty("index", out var callIndex) ?
+                var hasIndex = call.TryGetProperty("index", out var callIndex) &&
+                               callIndex.ValueKind == JsonValueKind.Number;
+                var index = hasIndex ?
                                 callIndex.GetInt32() :
                                 ordinal;
                 ordinal++;
 
-                if (!call.TryGetProperty("extra_content", out var extra))
+                var callID = call.TryGetProperty("id", out var idElement) &&
+                             idElement.ValueKind == JsonValueKind.String ?
+                                 idElement.GetString() :
+                                 null;
+
+                if (!string.IsNullOrEmpty(callID))
+                    toolCallIDs[index] = callID;
+                else if (hasIndex && toolCallIDs.TryGetValue(index, out var mappedID))
+                    callID = mappedID;
+
+                if (!call.TryGetProperty("extra_content", out var extra) ||
+                    extra.ValueKind is JsonValueKind.Null or JsonValueKind.Undefined)
                     continue;
 
-                if (!ToolExtras.TryGetValue(index, out var stored))
+                var extraNode = JsonNode.Parse(extra.GetRawText());
+
+                if (!string.IsNullOrEmpty(callID))
                 {
-                    stored = [];
-                    ToolExtras.Add(index, stored);
+                    if (!ToolExtrasByID.TryGetValue(callID, out var storedByID))
+                    {
+                        storedByID = [];
+                        ToolExtrasByID.Add(callID, storedByID);
+                    }
+
+                    Merge(storedByID, "extra_content", extraNode?.DeepClone());
                 }
 
-                Merge(stored, "extra_content", JsonNode.Parse(extra.GetRawText()));
+                if (hasIndex || string.IsNullOrEmpty(callID))
+                {
+                    if (!ToolExtras.TryGetValue(index, out var stored))
+                    {
+                        stored = [];
+                        ToolExtras.Add(index, stored);
+                    }
+
+                    Merge(stored, "extra_content", extraNode);
+                }
             }
         }
 
@@ -67,7 +107,10 @@ internal sealed class OpenAIReasoningState
 
     public void Attach(IList<AIContent> contents)
     {
-        if (Reasoning.Count == 0 && ToolExtras.Count == 0)
+        if (contents.Count == 0)
+            return;
+
+        if (!HasData && !contents.OfType<FunctionCallContent>().Any())
             return;
 
         foreach (var content in contents)
@@ -77,21 +120,55 @@ internal sealed class OpenAIReasoningState
         }
     }
 
-    public void Apply(AssistantChatMessage message)
+    public void Apply(AssistantChatMessage message, bool requiresThoughtSignature)
     {
 #pragma warning disable SCME0001
         foreach (var (name, value) in Reasoning)
             message.Patch.Set(Encoding.UTF8.GetBytes("$." + name), BinaryData.FromString(value!.ToJsonString()));
 
-        foreach (var (index, extra) in ToolExtras)
+        var         hasThoughtSignature = false;
+        JsonObject? firstToolExtra      = null;
+
+        for (var index = 0; index < message.ToolCalls.Count; index++)
         {
-            if (index >= message.ToolCalls.Count)
+            var call = message.ToolCalls[index];
+
+            if (!TryGetToolExtra(call.Id, index, out var stored) ||
+                stored["extra_content"] is not { } extraContent)
                 continue;
 
-            message.ToolCalls[index].Patch.Set("$.extra_content"u8, BinaryData.FromString(extra["extra_content"]!.ToJsonString()));
+            if (index == 0 && extraContent is JsonObject firstObject)
+                firstToolExtra = firstObject.DeepClone().AsObject();
+
+            if (HasThoughtSignature(extraContent))
+                hasThoughtSignature = true;
+
+            call.Patch.Set("$.extra_content"u8, BinaryData.FromString(extraContent.ToJsonString()));
+        }
+
+        if (requiresThoughtSignature && message.ToolCalls.Count > 0 && !hasThoughtSignature)
+        {
+            var extra  = firstToolExtra                ?? new JsonObject();
+            var google = extra["google"] as JsonObject ?? new JsonObject();
+            google["thought_signature"] = DUMMY_THOUGHT_SIGNATURE;
+            extra["google"]             = google.DeepClone();
+            message.ToolCalls[0].Patch.Set("$.extra_content"u8, BinaryData.FromString(extra.ToJsonString()));
         }
 #pragma warning restore SCME0001
     }
+
+    private bool TryGetToolExtra(string? callID, int index, out JsonObject extra)
+    {
+        if (!string.IsNullOrEmpty(callID) && ToolExtrasByID.TryGetValue(callID, out extra!))
+            return true;
+
+        return ToolExtras.TryGetValue(index, out extra!);
+    }
+
+    private static bool HasThoughtSignature(JsonNode extraContent) =>
+        extraContent["google"]?["thought_signature"] is JsonValue value &&
+        value.TryGetValue<string>(out var signature)                    &&
+        !string.IsNullOrEmpty(signature);
 
     private static string ReadText(JsonElement value)
     {
@@ -158,7 +235,7 @@ internal sealed class OpenAIReasoningState
                 existingValue.TryGetValue<string>
                     (out var previous)                          &&
                 incomingValue.TryGetValue<string>(out var next) &&
-                name is "reasoning_content" or "reasoning" or "thinking" or "text" or "summary" or "data" or "signature" or "thought_signature":
+                name is "reasoning_content" or "reasoning" or "thinking" or "text" or "summary" or "data" or "signature":
                 target[name] = previous + next;
                 break;
             default:

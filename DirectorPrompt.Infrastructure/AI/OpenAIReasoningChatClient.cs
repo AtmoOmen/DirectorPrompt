@@ -11,7 +11,8 @@ namespace DirectorPrompt.Infrastructure.AI;
 internal sealed class OpenAIReasoningChatClient
 (
     IChatClient inner,
-    bool        requiresReasoningContent
+    bool        requiresReasoningContent,
+    bool        requiresThoughtSignature
 ) : DelegatingChatClient(inner)
 {
     public override async Task<ChatResponse> GetResponseAsync
@@ -88,27 +89,48 @@ internal sealed class OpenAIReasoningChatClient
                                )
                                .FirstOrDefault(value => value is not null);
 
-            if (state is null && requiresReasoningContent && message.Contents.OfType<FunctionCallContent>().Any())
-                state = new OpenAIReasoningState
-                {
-                    Reasoning = { ["reasoning_content"] = string.Empty }
-                };
+            var hasToolCalls = message.Contents.OfType<FunctionCallContent>().Any();
 
-            if (state is null)
+            if (state is not { HasData: true })
             {
-                yield return message;
-                continue;
+                if (!hasToolCalls || (!requiresReasoningContent && !requiresThoughtSignature))
+                {
+                    yield return message;
+                    continue;
+                }
+
+                state = new OpenAIReasoningState();
+
+                if (requiresReasoningContent)
+                    state.Reasoning["reasoning_content"] = string.Empty;
             }
 
-            var native = new AssistantChatMessage
-            (
-                string.Concat(message.Contents.OfType<TextContent>().Select(content => content.Text))
-            );
+            var text = string.Concat(message.Contents.OfType<TextContent>().Select(content => content.Text));
+            var toolCalls = message.Contents
+                                   .OfType<FunctionCallContent>()
+                                   .Select
+                                   (call => ChatToolCall.CreateFunctionToolCall
+                                    (
+                                        call.CallId,
+                                        call.Name,
+                                        call.Arguments is null ?
+                                            BinaryData.FromString("{}") :
+                                            BinaryData.FromObjectAsJson(call.Arguments)
+                                    )
+                                   )
+                                   .ToList();
 
-            foreach (var call in message.Contents.OfType<FunctionCallContent>())
-                native.ToolCalls.Add(ChatToolCall.CreateFunctionToolCall(call.CallId, call.Name, BinaryData.FromObjectAsJson(call.Arguments)));
+            var native = toolCalls.Count > 0 && string.IsNullOrEmpty(text) ?
+                             new AssistantChatMessage(toolCalls) :
+                             new AssistantChatMessage(text);
 
-            state.Apply(native);
+            if (!string.IsNullOrEmpty(text))
+            {
+                foreach (var toolCall in toolCalls)
+                    native.ToolCalls.Add(toolCall);
+            }
+
+            state.Apply(native, requiresThoughtSignature);
             yield return new ChatMessage(message.Role, message.Contents)
             {
                 AuthorName           = message.AuthorName,

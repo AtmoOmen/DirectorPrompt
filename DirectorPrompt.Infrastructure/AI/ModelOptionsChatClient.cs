@@ -172,21 +172,54 @@ public sealed partial class ModelOptionsChatClient
     {
         var openRouter = endpoint.Equals("openrouter.ai", StringComparison.OrdinalIgnoreCase);
 
-        if (model.Contains("gemini", StringComparison.Ordinal) && !openRouter && !endpoint.Equals("opencode.ai", StringComparison.OrdinalIgnoreCase))
+        if (model.Contains("gemini", StringComparison.Ordinal) &&
+            !openRouter                                        &&
+            !endpoint.Equals("opencode.ai", StringComparison.OrdinalIgnoreCase))
         {
-            var extraBody = parameters["extra_body"] as JsonObject  ?? new JsonObject();
-            var google    = extraBody["google"] as JsonObject       ?? new JsonObject();
-            var thinking  = google["thinking_config"] as JsonObject ?? new JsonObject();
-            thinking["include_thoughts"] ??= true;
-            google["thinking_config"]    =   thinking.DeepClone();
-            extraBody["google"]          =   google.DeepClone();
-            parameters["extra_body"]     =   extraBody.DeepClone();
+            var hasExplicitThinkingConfig = parameters["extra_body"]?["google"]?["thinking_config"] is JsonObject;
 
-            if (thinking["thinking_level"] is not null || thinking["thinking_budget"] is not null)
+            if (parameters["reasoning_effort"] is not null && !hasExplicitThinkingConfig)
             {
                 options.Reasoning = null;
                 return;
             }
+
+            var extraBody = parameters["extra_body"] as JsonObject  ?? new JsonObject();
+            var google    = extraBody["google"] as JsonObject       ?? new JsonObject();
+            var thinking  = google["thinking_config"] as JsonObject ?? new JsonObject();
+
+            if (effort == "none")
+            {
+                thinking["include_thoughts"] ??= false;
+            }
+            else
+            {
+                thinking["include_thoughts"] ??= true;
+
+                if (!string.IsNullOrEmpty(effort)      &&
+                    thinking["thinking_level"] is null &&
+                    thinking["thinking_budget"] is null)
+                {
+                    var thinkingLevel = effort switch
+                    {
+                        "minimal" or "low" or "medium" or "high" => effort,
+                        "xhigh" or "max" => model.Contains("gemini-4", StringComparison.Ordinal) ?
+                                                "xhigh" :
+                                                "high",
+                        _ => null
+                    };
+
+                    if (thinkingLevel is not null)
+                        thinking["thinking_level"] = thinkingLevel;
+                }
+            }
+
+            google["thinking_config"] = thinking.DeepClone();
+            extraBody["google"]       = google.DeepClone();
+            parameters["extra_body"]  = extraBody.DeepClone();
+            parameters.Remove("reasoning_effort");
+            options.Reasoning = null;
+            return;
         }
 
         if (string.IsNullOrEmpty(effort))
@@ -205,10 +238,9 @@ public sealed partial class ModelOptionsChatClient
             parameters["enable_thinking"] ??= effort != "none";
             options.Reasoning             =   null;
         }
-        else if (model.Contains
-                     ("deepseek", StringComparison.Ordinal)       ||
-                 model.Contains("kimi", StringComparison.Ordinal) ||
-                 model.Contains("glm",  StringComparison.Ordinal))
+        else if (model.Contains("deepseek", StringComparison.Ordinal) ||
+                 model.Contains("kimi",     StringComparison.Ordinal) ||
+                 model.Contains("glm",      StringComparison.Ordinal))
         {
             parameters["thinking"] ??= new JsonObject
             {
@@ -221,6 +253,7 @@ public sealed partial class ModelOptionsChatClient
         else
         {
             parameters["reasoning_effort"] ??= effort;
+            options.Reasoning              =   null;
         }
     }
 

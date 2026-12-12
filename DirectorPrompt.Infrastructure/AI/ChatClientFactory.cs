@@ -173,11 +173,13 @@ public sealed class ChatClientFactory : IChatClientFactory, IDisposable
 
         var chatClient = openAIClient.GetChatClient(model.ModelName);
 
-        var requiresReasoningContent = model.ModelName.Contains
-                                           ("deepseek", StringComparison.OrdinalIgnoreCase) ||
+        var requiresReasoningContent = model.ModelName.Contains("deepseek", StringComparison.OrdinalIgnoreCase) ||
                                        options.Endpoint?.Host.Equals("api.deepseek.com", StringComparison.OrdinalIgnoreCase) == true;
 
-        return new OpenAIReasoningChatClient(chatClient.AsIChatClient(), requiresReasoningContent);
+        var requiresThoughtSignature = model.ModelName.Contains("gemini", StringComparison.OrdinalIgnoreCase) ||
+                                       options.Endpoint?.Host.Equals("generativelanguage.googleapis.com", StringComparison.OrdinalIgnoreCase) == true;
+
+        return new OpenAIReasoningChatClient(chatClient.AsIChatClient(), requiresReasoningContent, requiresThoughtSignature);
     }
 
     private static IChatClient CreateAnthropicClient(ProviderConfig provider, ModelConfig model)
